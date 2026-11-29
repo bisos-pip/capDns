@@ -95,6 +95,11 @@ import collections
 
 from bisos.dnsCap import dnsCap_seedInfo
 
+# The /etc/hosts dblocks are expanded in-process: py-dblock.cs is on PATH only on a dev host (devbin),
+# and importing bisos.pyDblock makes it a requirement of bisos.dnsCap.
+from bisos.pyDblock import updateDblock
+import bisos.pyDblock.dblock_runResult  # noqa: F401  registers bx:dblock:global:run-result-stdout
+
 import logging
 log = logging.getLogger(__name__)
 
@@ -190,7 +195,6 @@ class dnsCap_update(cs.Cmnd):
 
         import pathlib
         import datetime
-        import shutil
 
         ci = dnsCap_seedInfo.cmndsControlInfo
 
@@ -215,22 +219,24 @@ class dnsCap_update(cs.Cmnd):
             return failed(cmndOutcome)
         b_io.ann.note(f"Backed up /etc/hosts to {backupFile}")
 
-        import sys
+        import tempfile
 
-        pyDblockCs = shutil.which('py-dblock.cs')
-        if not pyDblockCs:
-            b_io.ann.note("ERROR: py-dblock.cs not found in PATH")
-            return failed(cmndOutcome)
-
-        import os
-        updateResult = subprocess.run(
-            ['sudo', '-E', f'PATH={os.environ.get("PATH", "")}',
-             sys.executable, pyDblockCs, '-i', 'updateDblocks', str(hostsFile)],
-            capture_output=True, text=True,
-        )
-        if updateResult.returncode != 0:
-            b_io.ann.note(f"ERROR: py-dblock.cs failed: {updateResult.stderr}")
-            return failed(cmndOutcome)
+        # Expand a copy as the invoking user (the dblock commands only read), then install it as root.
+        with tempfile.TemporaryDirectory() as tmpDir:
+            tmpHosts = pathlib.Path(tmpDir) / 'hosts'
+            tmpHosts.write_text(hostsFile.read_text())
+            try:
+                updateDblock.expandAll(tmpHosts)
+            except Exception as exc:
+                b_io.ann.note(f"ERROR: dblock expansion of /etc/hosts failed: {exc}")
+                return failed(cmndOutcome)
+            installResult = subprocess.run(
+                ['sudo', 'cp', str(tmpHosts), str(hostsFile)],
+                capture_output=True, text=True,
+            )
+            if installResult.returncode != 0:
+                b_io.ann.note(f"ERROR: failed to write /etc/hosts: {installResult.stderr}")
+                return failed(cmndOutcome)
         b_io.ann.note(f"Updated /etc/hosts for {ci.fqdn}")
 
         return cmndOutcome.set(opError=b.OpError.Success)
